@@ -34,8 +34,11 @@ export async function POST(request: Request) {
     return NextResponse.json({ error: `Maximum ${MAX_FILES} files allowed per upload` }, { status: 400 });
   }
 
+  const isServerless = Boolean(
+    process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME || process.env.LAMBDA_TASK_ROOT
+  );
   const uploadDir = path.join(process.cwd(), "public", "uploads");
-  if (!fs.existsSync(uploadDir)) {
+  if (!isServerless && !fs.existsSync(uploadDir)) {
     fs.mkdirSync(uploadDir, { recursive: true });
   }
 
@@ -56,9 +59,13 @@ export async function POST(request: Request) {
       );
     }
     const buffer = Buffer.from(await file.arrayBuffer());
-    const filename = `${Date.now()}-${crypto.randomUUID().slice(0, 8)}${ext}`;
-    fs.writeFileSync(path.join(uploadDir, filename), buffer);
-    urls.push(`/uploads/${filename}`);
+    if (isServerless) {
+      urls.push(`data:${file.type};base64,${buffer.toString("base64")}`);
+    } else {
+      const filename = `${Date.now()}-${crypto.randomUUID().slice(0, 8)}${ext}`;
+      fs.writeFileSync(path.join(uploadDir, filename), buffer);
+      urls.push(`/uploads/${filename}`);
+    }
   }
 
   return NextResponse.json({ urls }, { status: 201 });

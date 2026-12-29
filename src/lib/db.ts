@@ -1,5 +1,6 @@
 import crypto from "crypto";
 import fs from "fs";
+import os from "os";
 import path from "path";
 import mongoose from "mongoose";
 import { DEFAULT_CATEGORIES, DEFAULT_SITE_SETTINGS } from "@/config/siteConfig";
@@ -50,17 +51,24 @@ interface LocalStoreData {
   adminUsers: AdminUserRecord[];
 }
 
-const DATA_DIR = path.join(process.cwd(), "data");
+const IS_SERVERLESS = Boolean(
+  process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME || process.env.LAMBDA_TASK_ROOT
+);
+const DATA_DIR = IS_SERVERLESS
+  ? path.join(os.tmpdir(), "aashray-data")
+  : path.join(process.cwd(), "data");
 const STORE_PATH = path.join(DATA_DIR, "store.json");
 
 const globalForDb = globalThis as unknown as {
   mongooseConn?: Promise<typeof mongoose> | null;
   seededMongo?: boolean;
   seededLocal?: boolean;
+  memoryStore?: LocalStoreData | null;
 };
 
 export function isMongoConfigured(): boolean {
-  return Boolean(process.env.MONGODB_URI && process.env.MONGODB_URI.trim().length > 0);
+  const uri = process.env.MONGODB_URI?.trim() || "";
+  return uri.startsWith("mongodb://") || uri.startsWith("mongodb+srv://");
 }
 
 export function getStorageMode(): "mongodb" | "local-json" {
@@ -70,10 +78,16 @@ export function getStorageMode(): "mongodb" | "local-json" {
 async function connectMongo(): Promise<typeof mongoose> {
   const uri = process.env.MONGODB_URI!.trim();
   if (!globalForDb.mongooseConn) {
-    globalForDb.mongooseConn = mongoose.connect(uri, {
-      bufferCommands: false,
-      maxPoolSize: 10,
-    });
+    globalForDb.mongooseConn = mongoose
+      .connect(uri, {
+        bufferCommands: false,
+        maxPoolSize: 10,
+        serverSelectionTimeoutMS: 5000,
+      })
+      .catch((err) => {
+        globalForDb.mongooseConn = null;
+        throw err;
+      });
   }
   const conn = await globalForDb.mongooseConn;
   if (!globalForDb.seededMongo) {
@@ -116,55 +130,74 @@ async function seedMongoDefaults(): Promise<void> {
   }
 }
 
-async function readLocalStore(): Promise<LocalStoreData> {
-  if (!fs.existsSync(DATA_DIR)) {
-    fs.mkdirSync(DATA_DIR, { recursive: true });
-  }
-  if (!fs.existsSync(STORE_PATH)) {
-    const seedAdmin = await getInitialAdminSeed();
-    const initial: LocalStoreData = {
-      properties: [], // Zero fake listings — genuine properties added via Admin Dashboard
-      categories: DEFAULT_CATEGORIES,
-      enquiries: [],
-      leads: [],
-      testimonials: [], // Zero fake reviews — genuine reviews added via Admin Dashboard
-      settings: DEFAULT_SITE_SETTINGS,
-      adminUsers: [seedAdmin],
-    };
-    writeLocalStoreSync(initial);
-    globalForDb.seededLocal = true;
-    return initial;
-  }
-
-  const raw = fs.readFileSync(STORE_PATH, "utf-8").replace(/^\uFEFF/, "");
-  const parsed = JSON.parse(raw) as Partial<LocalStoreData>;
-  const data: LocalStoreData = {
-    properties: Array.isArray(parsed.properties) ? parsed.properties : [],
-    categories:
-      Array.isArray(parsed.categories) && parsed.categories.length > 0
-        ? parsed.categories
-        : DEFAULT_CATEGORIES,
-    enquiries: Array.isArray(parsed.enquiries) ? parsed.enquiries : [],
-    leads: Array.isArray(parsed.leads) ? parsed.leads : [],
-    testimonials: Array.isArray(parsed.testimonials) ? parsed.testimonials : [],
-    settings: { ...DEFAULT_SITE_SETTINGS, ...(parsed.settings || {}) },
-    adminUsers: Array.isArray(parsed.adminUsers) ? parsed.adminUsers : [],
+async function createDefaultLocalStore(): Promise<LocalStoreData> {
+  const seedAdmin = await getInitialAdminSeed();
+  return {
+    properties: [], // Zero fake listings — genuine properties added via Admin Dashboard
+    categories: DEFAULT_CATEGORIES,
+    enquiries: [],
+    leads: [],
+    testimonials: [], // Zero fake reviews — genuine reviews added via Admin Dashboard
+    settings: DEFAULT_SITE_SETTINGS,
+    adminUsers: [seedAdmin],
   };
+}
 
-  if (data.adminUsers.length === 0) {
-    data.adminUsers.push(await getInitialAdminSeed());
-    writeLocalStoreSync(data);
+async function readLocalStore(): Promise<LocalStoreData> {
+  try {
+    if (!fs.existsSync(DATA_DIR)) {
+      fs.mkdirSync(DATA_DIR, { recursive: true });
+    }
+    if (!fs.existsSync(STORE_PATH)) {
+      const initial = globalForDb.memoryStore || (await createDefaultLocalStore());
+      globalForDb.memoryStore = initial;
+      writeLocalStoreSync(initial);
+      globalForDb.seededLocal = true;
+      return initial;
+    }
+
+    const raw = fs.readFileSync(STORE_PATH, "utf-8").replace(/^\uFEFF/, "");
+    const parsed = JSON.parse(raw) as Partial<LocalStoreData>;
+    const data: LocalStoreData = {
+      properties: Array.isArray(parsed.properties) ? parsed.properties : [],
+      categories:
+        Array.isArray(parsed.categories) && parsed.categories.length > 0
+          ? parsed.categories
+          : DEFAULT_CATEGORIES,
+      enquiries: Array.isArray(parsed.enquiries) ? parsed.enquiries : [],
+      leads: Array.isArray(parsed.leads) ? parsed.leads : [],
+      testimonials: Array.isArray(parsed.testimonials) ? parsed.testimonials : [],
+      settings: { ...DEFAULT_SITE_SETTINGS, ...(parsed.settings || {}) },
+      adminUsers: Array.isArray(parsed.adminUsers) ? parsed.adminUsers : [],
+    };
+
+    if (data.adminUsers.length === 0) {
+      data.adminUsers.push(await getInitialAdminSeed());
+      writeLocalStoreSync(data);
+    }
+    globalForDb.memoryStore = data;
+    return data;
+  } catch (err) {
+    console.warn("[db] Local store unavailable, using in-memory fallback:", err);
+    if (!globalForDb.memoryStore) {
+      globalForDb.memoryStore = await createDefaultLocalStore();
+    }
+    return globalForDb.memoryStore;
   }
-  return data;
 }
 
 function writeLocalStoreSync(data: LocalStoreData): void {
-  if (!fs.existsSync(DATA_DIR)) {
-    fs.mkdirSync(DATA_DIR, { recursive: true });
+  globalForDb.memoryStore = data;
+  try {
+    if (!fs.existsSync(DATA_DIR)) {
+      fs.mkdirSync(DATA_DIR, { recursive: true });
+    }
+    const tmpPath = `${STORE_PATH}.${crypto.randomUUID()}.tmp`;
+    fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2), "utf-8");
+    fs.renameSync(tmpPath, STORE_PATH);
+  } catch (err) {
+    console.warn("[db] Could not persist store to disk (keeping in memory):", err);
   }
-  const tmpPath = `${STORE_PATH}.${crypto.randomUUID()}.tmp`;
-  fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2), "utf-8");
-  fs.renameSync(tmpPath, STORE_PATH);
 }
 
 function stripMongoMeta<T extends object>(doc: T): T {
@@ -194,10 +227,14 @@ function makeUniqueSlug(base: string, existingSlugs: string[]): string {
 // ============================================================
 export async function getSiteSettings(): Promise<SiteSettings> {
   if (isMongoConfigured()) {
-    await connectMongo();
-    const doc = await SiteSettingsModel.findOne({ key: "primary" }).lean();
-    if (!doc) return DEFAULT_SITE_SETTINGS;
-    return { ...DEFAULT_SITE_SETTINGS, ...stripMongoMeta(doc) } as SiteSettings;
+    try {
+      await connectMongo();
+      const doc = await SiteSettingsModel.findOne({ key: "primary" }).lean();
+      if (!doc) return DEFAULT_SITE_SETTINGS;
+      return { ...DEFAULT_SITE_SETTINGS, ...stripMongoMeta(doc) } as SiteSettings;
+    } catch (err) {
+      console.warn("[db] MongoDB unavailable for getSiteSettings, using fallback:", err);
+    }
   }
   const store = await readLocalStore();
   return store.settings;
@@ -239,10 +276,14 @@ export async function findAdminByEmail(email: string): Promise<AdminUserRecord |
 // ============================================================
 export async function getCategories(includeInactive = false): Promise<CategoryRecord[]> {
   if (isMongoConfigured()) {
-    await connectMongo();
-    const filter = includeInactive ? {} : { active: true };
-    const docs = await CategoryModel.find(filter).sort({ order: 1, name: 1 }).lean();
-    return docs.map((d) => stripMongoMeta(d) as CategoryRecord);
+    try {
+      await connectMongo();
+      const filter = includeInactive ? {} : { active: true };
+      const docs = await CategoryModel.find(filter).sort({ order: 1, name: 1 }).lean();
+      return docs.map((d) => stripMongoMeta(d) as CategoryRecord);
+    } catch (err) {
+      console.warn("[db] MongoDB unavailable for getCategories, using fallback:", err);
+    }
   }
   const store = await readLocalStore();
   return store.categories
@@ -318,38 +359,42 @@ export async function deleteCategory(id: string): Promise<boolean> {
 // ============================================================
 export async function getProperties(filter: PropertyFilter = {}): Promise<PropertyRecord[]> {
   if (isMongoConfigured()) {
-    await connectMongo();
-    const query: Record<string, unknown> = {};
-    if (filter.category && filter.category !== "all") query.category = filter.category;
-    if (filter.listingType && filter.listingType !== "all") query.listingType = filter.listingType;
-    if (filter.area && filter.area !== "all") query.areaName = new RegExp(escapeRegex(filter.area), "i");
-    if (filter.status && filter.status !== "all") query.status = filter.status;
-    if (typeof filter.featured === "boolean") query.featured = filter.featured;
-    if (typeof filter.exclusive === "boolean") query.exclusive = filter.exclusive;
-    if (typeof filter.bedrooms === "number" && filter.bedrooms > 0) {
-      query.bedrooms = filter.bedrooms >= 5 ? { $gte: 5 } : filter.bedrooms;
-    }
-    if (typeof filter.minPrice === "number" || typeof filter.maxPrice === "number") {
-      const priceCond: Record<string, number> = {};
-      if (typeof filter.minPrice === "number" && filter.minPrice > 0) priceCond.$gte = filter.minPrice;
-      if (typeof filter.maxPrice === "number" && filter.maxPrice > 0) priceCond.$lte = filter.maxPrice;
-      if (Object.keys(priceCond).length > 0) query.price = priceCond;
-    }
-    if (filter.q && filter.q.trim()) {
-      const re = new RegExp(escapeRegex(filter.q.trim()), "i");
-      query.$or = [{ title: re }, { location: re }, { areaName: re }, { description: re }];
-    }
+    try {
+      await connectMongo();
+      const query: Record<string, unknown> = {};
+      if (filter.category && filter.category !== "all") query.category = filter.category;
+      if (filter.listingType && filter.listingType !== "all") query.listingType = filter.listingType;
+      if (filter.area && filter.area !== "all") query.areaName = new RegExp(escapeRegex(filter.area), "i");
+      if (filter.status && filter.status !== "all") query.status = filter.status;
+      if (typeof filter.featured === "boolean") query.featured = filter.featured;
+      if (typeof filter.exclusive === "boolean") query.exclusive = filter.exclusive;
+      if (typeof filter.bedrooms === "number" && filter.bedrooms > 0) {
+        query.bedrooms = filter.bedrooms >= 5 ? { $gte: 5 } : filter.bedrooms;
+      }
+      if (typeof filter.minPrice === "number" || typeof filter.maxPrice === "number") {
+        const priceCond: Record<string, number> = {};
+        if (typeof filter.minPrice === "number" && filter.minPrice > 0) priceCond.$gte = filter.minPrice;
+        if (typeof filter.maxPrice === "number" && filter.maxPrice > 0) priceCond.$lte = filter.maxPrice;
+        if (Object.keys(priceCond).length > 0) query.price = priceCond;
+      }
+      if (filter.q && filter.q.trim()) {
+        const re = new RegExp(escapeRegex(filter.q.trim()), "i");
+        query.$or = [{ title: re }, { location: re }, { areaName: re }, { description: re }];
+      }
 
-    const sortMap: Record<string, Record<string, 1 | -1>> = {
-      newest: { createdAt: -1 },
-      "price-asc": { price: 1 },
-      "price-desc": { price: -1 },
-      "area-desc": { carpetAreaSqFt: -1 },
-    };
-    const docs = await PropertyModel.find(query)
-      .sort(sortMap[filter.sort || "newest"] || { createdAt: -1 })
-      .lean();
-    return docs.map((d) => stripMongoMeta(d) as PropertyRecord);
+      const sortMap: Record<string, Record<string, 1 | -1>> = {
+        newest: { createdAt: -1 },
+        "price-asc": { price: 1 },
+        "price-desc": { price: -1 },
+        "area-desc": { carpetAreaSqFt: -1 },
+      };
+      const docs = await PropertyModel.find(query)
+        .sort(sortMap[filter.sort || "newest"] || { createdAt: -1 })
+        .lean();
+      return docs.map((d) => stripMongoMeta(d) as PropertyRecord);
+    } catch (err) {
+      console.warn("[db] MongoDB unavailable for getProperties, using fallback:", err);
+    }
   }
 
   const store = await readLocalStore();
@@ -654,10 +699,14 @@ export async function deleteLead(id: string): Promise<boolean> {
 // ============================================================
 export async function getTestimonials(onlyPublished = true): Promise<TestimonialRecord[]> {
   if (isMongoConfigured()) {
-    await connectMongo();
-    const filter = onlyPublished ? { published: true } : {};
-    const docs = await TestimonialModel.find(filter).sort({ createdAt: -1 }).lean();
-    return docs.map((d) => stripMongoMeta(d) as TestimonialRecord);
+    try {
+      await connectMongo();
+      const filter = onlyPublished ? { published: true } : {};
+      const docs = await TestimonialModel.find(filter).sort({ createdAt: -1 }).lean();
+      return docs.map((d) => stripMongoMeta(d) as TestimonialRecord);
+    } catch (err) {
+      console.warn("[db] MongoDB unavailable for getTestimonials, using fallback:", err);
+    }
   }
   const store = await readLocalStore();
   return store.testimonials
